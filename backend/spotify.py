@@ -15,9 +15,11 @@ Three ideas shape this module:
   message goes out only for a new track, a play/pause or a seek. The progress
   bar isn't fed once a second: each message carries the position, and the
   overlay advances it on its own clock from there.
-- **Song requests win.** When a viewer's YouTube request starts, Spotify is
-  paused, and resumed once the request queue runs dry -- but only if *we* were
-  the ones who paused it. See `_handoff`.
+- **Song requests win.** When a viewer's YouTube request starts, whatever is
+  playing is paused, and resumed once the request queue runs dry -- but only
+  if *we* were the ones who paused it. That covers Spotify *and* every other
+  MPRIS player, which is how a YouTube playlist in a browser tab gets paused
+  too: the browser is on the bus under its own name. See `_handoff`.
 """
 
 import asyncio
@@ -35,6 +37,18 @@ BUS_NAME = "org.mpris.MediaPlayer2.spotify"
 OBJECT_PATH = "/org/mpris/MediaPlayer2"
 PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
+
+# Every MPRIS player owns a bus name starting with this. Spotify's is fixed,
+# but a browser's isn't (`...brave.instance2`: the number changes per launch),
+# so the others can't be constants -- they're looked up when needed.
+MPRIS_PREFIX = "org.mpris.MediaPlayer2."
+# The bus's own "phone book" service, which is who you ask for that list.
+DBUS_NAME = "org.freedesktop.DBus"
+DBUS_PATH = "/org/freedesktop/DBus"
+
+# A frozen player never answers, and one unanswered call would stall the whole
+# loop. Any player that takes longer than this is treated as not there.
+CALL_TIMEOUT = 1.0
 
 # Album art is the one URL in the payload that the overlay will actually
 # fetch. Spotify's CDN is the only place it may point: the twin of /ws only
@@ -114,29 +128,45 @@ class SpotifyWatcher:
         # The last state *broadcast*, and when: what the overlays believe.
         self._sent: dict | None = None
         self._sent_at = 0.0
-        # Handoff bookkeeping -- see _handoff.
+        # Handoff bookkeeping -- see _handoff. `_held` is every player we
+        # paused: bus name -> the title it was on when we paused it.
         self._last_request: str | None = None
-        self._we_paused = False
+        self._held: dict[str, str] = {}
 
     # --- talking to the bus -----------------------------------------------------
-    async def _call(self, interface: str, member: str, signature: str = "", body: list | None = None):
-        """One method call on Spotify. Returns the reply body, or None if
-        Spotify isn't there. Raises only if the bus itself is unusable."""
+    async def _call(
+        self,
+        interface: str,
+        member: str,
+        signature: str = "",
+        body: list | None = None,
+        destination: str = BUS_NAME,
+        path: str = OBJECT_PATH,
+    ):
+        """One method call, on Spotify unless told otherwise. Returns the
+        reply body, or None if that player isn't there (or isn't answering).
+        Raises only if the bus itself is unusable."""
         if self._bus is None or not self._bus.connected:
             # The session bus, found through DBUS_SESSION_BUS_ADDRESS. Kept
             # open between polls; reopened if the connection ever drops.
             self._bus = await MessageBus().connect()
             self._bus_warned = False
-        reply = await self._bus.call(
-            Message(
-                destination=BUS_NAME,
-                path=OBJECT_PATH,
-                interface=interface,
-                member=member,
-                signature=signature,
-                body=body or [],
+        try:
+            reply = await asyncio.wait_for(
+                self._bus.call(
+                    Message(
+                        destination=destination,
+                        path=path,
+                        interface=interface,
+                        member=member,
+                        signature=signature,
+                        body=body or [],
+                    )
+                ),
+                CALL_TIMEOUT,
             )
-        )
+        except asyncio.TimeoutError:
+            return None
         if reply is None or reply.message_type == MessageType.ERROR:
             # Nearly always ServiceUnknown: Spotify is closed.
             return None
@@ -145,6 +175,20 @@ class SpotifyWatcher:
     async def _read(self) -> dict:
         body = await self._call(PROPS_IFACE, "GetAll", "s", [PLAYER_IFACE])
         return parse_player(body[0]) if body else dict(STOPPED)
+
+    async def _players(self) -> list[str]:
+        """Bus names of every MPRIS player running right now, Spotify included."""
+        body = await self._call(DBUS_NAME, "ListNames", destination=DBUS_NAME, path=DBUS_PATH)
+        return [name for name in (body[0] if body else []) if name.startswith(MPRIS_PREFIX)]
+
+    async def _peek(self, name: str) -> tuple[bool, str] | None:
+        """(is it playing, what title is it on) for one player; None if gone."""
+        body = await self._call(PROPS_IFACE, "GetAll", "s", [PLAYER_IFACE], destination=name)
+        if not body:
+            return None
+        meta = _plain(body[0].get("Metadata")) or {}
+        playing = _plain(body[0].get("PlaybackStatus")) == "Playing"
+        return playing, str(_plain(meta.get("xesam:title")) or "")
 
     # --- what the overlays see --------------------------------------------------
     @staticmethod
@@ -181,39 +225,52 @@ class SpotifyWatcher:
         return abs(state["position_ms"] - expected) > SEEK_TOLERANCE_MS
 
     # --- yielding to song requests ------------------------------------------------
-    async def _handoff(self, state: dict) -> None:
-        """Pause Spotify for a song request; give it back afterwards.
+    async def _handoff(self) -> None:
+        """Pause whatever is playing for a song request; give it back afterwards.
 
-        Edge-triggered, on purpose. Spotify is paused once, when a request
+        Edge-triggered, on purpose. Players are paused once, when a request
         *becomes* audible -- not held down for as long as one is playing. If
         you press play in Spotify yourself mid-request, that's your call and
         it stays playing; a loop that re-paused every second would be a fight
         you can't win from the keyboard.
 
-        `_we_paused` is the other half: Spotify is only resumed if this code
-        paused it. Without that, the end of a request would start Spotify
+        `_held` is the other half: a player is only resumed if this code
+        paused it. Without that, the end of a request would start music
         playing on a stream where you'd deliberately left it off.
+
+        Spotify is paused for every new request. Other players (browsers) are
+        only paused when the queue goes from *silent* to audible, not between
+        two back-to-back requests -- because a browser might be the thing
+        playing the request (the song overlay open in a tab while testing),
+        and by the second request it would be pausing itself. Going from
+        silent, the overlay can't have started yet, so anything "Playing" is
+        somebody else.
         """
         request = self._audible_request()
-        if request and request != self._last_request and state["playing"]:
-            if await self._call(PLAYER_IFACE, "Pause") is not None:
-                self._we_paused = True
-                print("[spotify] Paused for a song request")
+        if request and request != self._last_request:
+            from_silence = self._last_request is None
+            for name in await self._players():
+                if name in self._held or (name != BUS_NAME and not from_silence):
+                    continue
+                peek = await self._peek(name)
+                if peek and peek[0] and await self._call(PLAYER_IFACE, "Pause", destination=name) is not None:
+                    self._held[name] = peek[1]
+                    print(f"[spotify] Paused {name.removeprefix(MPRIS_PREFIX)} for a song request")
         self._last_request = request
 
-        if self._we_paused and not state["running"]:
-            # Spotify was closed while we held it. Nothing left to resume.
-            self._we_paused = False
-        elif self._we_paused and self._queue_idle():
-            # Idle means empty *and* not paused: after a panic the queue is
-            # paused, and music coming back on its own would be exactly what
-            # the panic button was pressed to stop. Resume brings it back.
-            self._we_paused = False
-            # Still paused? Then it's ours to restart. If it's playing, you
-            # already restarted it yourself.
-            if not state["playing"]:
-                await self._call(PLAYER_IFACE, "Play")
-                print("[spotify] Request queue empty, resumed")
+        # Idle means empty *and* not paused: after a panic the queue is
+        # paused, and music coming back on its own would be exactly what the
+        # panic button was pressed to stop. Resume brings it back.
+        if self._held and self._queue_idle():
+            held, self._held = self._held, {}
+            for name, title in held.items():
+                # Ours to restart only if it's exactly as we left it: still
+                # there, still paused, still on the same thing. Playing means
+                # you restarted it yourself; a different title means the tab
+                # was closed or changed and "Play" would start something else.
+                if await self._peek(name) == (False, title):
+                    await self._call(PLAYER_IFACE, "Play", destination=name)
+                    print(f"[spotify] Request queue empty, resumed {name.removeprefix(MPRIS_PREFIX)}")
 
     # --- the loop ---------------------------------------------------------------
     def nudge(self) -> None:
@@ -222,7 +279,7 @@ class SpotifyWatcher:
 
     async def _tick(self) -> None:
         state = await self._read()
-        await self._handoff(state)
+        await self._handoff()
         self._state, self._read_at = state, time.monotonic()
         if self._differs(state):
             self._sent, self._sent_at = state, self._read_at
