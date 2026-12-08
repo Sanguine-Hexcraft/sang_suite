@@ -22,6 +22,7 @@ from chat import ChatBot
 from commands import ChatCommands
 from ledger import LedgerIngester
 from mnm import DeathWatcher
+from obs_backup import backup as backup_obs_config
 from songs import SongQueue
 from spotify import SpotifyWatcher
 from twitch import ChatLine, TwitchAlerts
@@ -318,6 +319,13 @@ async def _refresh_once_serving() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Snapshot OBS's scenes/profiles into their git repo before anything else
+    # touches OBS. git blocks, so it runs on a worker thread; and a failed
+    # backup is only logged, never allowed to stop the backend booting.
+    try:
+        print(f"[obs-backup] {await asyncio.to_thread(backup_obs_config)}")
+    except Exception as exc:
+        print(f"[obs-backup] Failed: {exc}")
     # Try to connect at startup, but don't crash the app if OBS is offline —
     # the connection is lazy, so a button press later will retry.
     try:
