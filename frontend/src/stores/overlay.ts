@@ -133,6 +133,34 @@ export interface SpotifyState {
   received: number
 }
 
+// One thing that moved the subathon timer: a sub from Twitch, one credited
+// from the dashboard, or a manual +/- (`kind: 'manual'`, signed seconds).
+export interface SubathonEntry {
+  id: number
+  at: number // epoch ms
+  kind: 'sub' | 'resub' | 'manual'
+  user: string
+  tier: number | null
+  seconds: number // what was actually added, after the cap
+  capped: boolean // the cap swallowed some or all of it
+}
+
+// The subathon timer, from GET /api/subathon and `type: 'subathon'` pushes.
+// Times are durations true at the moment of sending, like Spotify's position;
+// `received` is stamped here so pages count down from their own clock.
+export interface SubathonState {
+  title: string
+  status: 'idle' | 'running' | 'paused' | 'ended'
+  remaining_ms: number
+  elapsed_ms: number
+  started_at: number | null
+  subs: number
+  added_ms: number
+  rules: { tier1_s: number; tier2_s: number; tier3_s: number; cap_s: number }
+  log: SubathonEntry[] // newest first
+  received: number // performance.now() on arrival, never sent
+}
+
 // Widget settings, mirroring the Pydantic models in backend/main.py. Fetched
 // over HTTP on load, then kept fresh by `type: 'config'` relay messages.
 export interface AlertKindConfig {
@@ -190,6 +218,7 @@ export const useOverlayStore = defineStore('overlay', () => {
   const deaths = ref<DeathState | null>(null)
   const songs = ref<SongState | null>(null)
   const spotify = ref<SpotifyState | null>(null)
+  const subathon = ref<SubathonState | null>(null)
   let socket: WebSocket | null = null
   let eventSeq = 0
 
@@ -260,6 +289,22 @@ export const useOverlayStore = defineStore('overlay', () => {
     }
   }
 
+  // State, same as Spotify: fetched on load and on every reconnect, stamped
+  // with when it landed so the countdown runs from here.
+  async function loadSubathon() {
+    try {
+      const res = await fetch('/api/subathon')
+      if (res.ok) setSubathon(await res.json())
+    } catch {
+      // No backend yet; the reconnect will try again.
+    }
+  }
+
+  // Also used by the dashboard with the reply to its own button presses.
+  function setSubathon(state: Omit<SubathonState, 'received'>) {
+    subathon.value = { ...state, received: performance.now() }
+  }
+
   function connect() {
     // Already open or opening? Don't stack a second socket.
     if (socket && socket.readyState !== WebSocket.CLOSED) return
@@ -307,6 +352,13 @@ export const useOverlayStore = defineStore('overlay', () => {
         spotify.value = { ...state, received: performance.now() }
         return
       }
+      // The subathon timer: state again, and a sub would otherwise land in the
+      // feed twice (once as the alert, once as the timer moving).
+      if (message.type === 'subathon') {
+        const { type: _type, ...state } = message
+        setSubathon(state)
+        return
+      }
       // Track before dispatch so a replayed batch advances the watermark even
       // if a later handler throws.
       if (typeof message.id === 'number' && message.id > lastSeenId) {
@@ -350,11 +402,14 @@ export const useOverlayStore = defineStore('overlay', () => {
     deaths,
     songs,
     spotify,
+    subathon,
     connect,
     loadConfig,
     loadDeaths,
     loadSongs,
     loadSpotify,
+    loadSubathon,
+    setSubathon,
     loadActivity,
     send,
   }

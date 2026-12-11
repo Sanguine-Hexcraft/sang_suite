@@ -20,7 +20,7 @@ const store = useOverlayStore()
 // Plain state rather than separate routes: the settings tab shares the draft,
 // save logic and store with everything else here. Paired with v-show (not
 // v-if) in the template, so switching tabs mid-edit keeps an unsaved draft.
-type Tab = 'live' | 'songs' | 'settings'
+type Tab = 'live' | 'songs' | 'subathon' | 'settings'
 const tab = ref<Tab>('live')
 
 // --- backend health -----------------------------------------------------
@@ -501,6 +501,138 @@ function testMedia(interrupt: boolean) {
   store.send(event)
 }
 
+// --- subathon ---------------------------------------------------------------
+// The backend owns the clock (backend/subathon.py); this tab only asks for
+// changes. Each POST answers with the new state, which goes straight into the
+// store; the same state is broadcast, so the overlay follows too.
+const subStatus = ref('')
+const subTitle = ref('')
+const subHours = ref(4)
+const subMinutes = ref(0)
+const subCreditUser = ref('')
+// Rules are edited in minutes and hours and sent in seconds.
+const subRules = ref({ tier1: 15, tier2: 30, tier3: 75, capHours: 0 })
+
+// Synced from the backend only when the values themselves change, not on
+// every state push: every sub sends a whole new state object, and syncing on
+// each would wipe out a rule you were halfway through typing.
+watch(
+  () => JSON.stringify(store.subathon?.rules ?? null),
+  () => {
+    const r = store.subathon?.rules
+    if (!r) return
+    subRules.value = {
+      tier1: r.tier1_s / 60,
+      tier2: r.tier2_s / 60,
+      tier3: r.tier3_s / 60,
+      capHours: r.cap_s / 3600,
+    }
+  },
+  { immediate: true },
+)
+watch(
+  () => store.subathon?.title,
+  (title) => {
+    if (title !== undefined) subTitle.value = title
+  },
+  { immediate: true },
+)
+
+async function subCall(path: string, body?: object) {
+  subStatus.value = ''
+  try {
+    const res = await fetch(`/api/subathon/${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    })
+    const data = await res.json().catch(() => ({}))
+    if (res.ok) store.setSubathon(data)
+    else subStatus.value = typeof data.detail === 'string' ? data.detail : `error: ${res.status}`
+    return res.ok
+  } catch (e) {
+    subStatus.value = `network error: ${e}`
+    return false
+  }
+}
+
+const subLive = computed(() => ['running', 'paused'].includes(store.subathon?.status ?? ''))
+
+function startSubathon() {
+  const minutes = Math.round(subHours.value * 60 + subMinutes.value)
+  if (minutes < 1) {
+    subStatus.value = 'give it at least a minute'
+    return
+  }
+  // Starting over wipes the clock, the sub count and the log.
+  if (subLive.value && !confirm('A subathon is already running. Start over from scratch?')) return
+  void subCall('start', { title: subTitle.value, minutes })
+}
+
+function endSubathon() {
+  if (!confirm('End the subathon now? The clock stops at its current time.')) return
+  void subCall('stop')
+}
+
+function saveSubRules() {
+  const r = subRules.value
+  void subCall('rules', {
+    title: subTitle.value,
+    tier1_s: Math.round(r.tier1 * 60),
+    tier2_s: Math.round(r.tier2 * 60),
+    tier3_s: Math.round(r.tier3 * 60),
+    cap_s: Math.round(r.capHours * 3600),
+  })
+}
+
+function creditSub(tier: number) {
+  void subCall('credit', { tier, user: subCreditUser.value.trim() || 'dashboard' })
+}
+
+// The tab's own clock, counted down from the last state the same way the
+// overlay does, so the two always agree.
+const subNow = ref(performance.now())
+let subTicker: ReturnType<typeof setInterval> | undefined
+onMounted(() => {
+  void store.loadSubathon()
+  subTicker = setInterval(() => (subNow.value = performance.now()), 500)
+})
+onUnmounted(() => clearInterval(subTicker))
+watch(
+  () => store.connected,
+  (up) => {
+    if (up) void store.loadSubathon()
+  },
+)
+
+const subRemaining = computed(() => {
+  const s = store.subathon
+  if (!s) return 0
+  const ran = s.status === 'running' ? subNow.value - s.received : 0
+  return Math.max(0, s.remaining_ms - ran)
+})
+const subElapsed = computed(() => {
+  const s = store.subathon
+  if (!s) return 0
+  const ran = s.status === 'running' ? Math.min(subNow.value - s.received, s.remaining_ms) : 0
+  return s.elapsed_ms + Math.max(0, ran)
+})
+// "running" with nothing left means it has run out and the backend just
+// hasn't been asked since; show it as ended rather than a stuck 0:00:00.
+const subShownStatus = computed(() => {
+  const s = store.subathon
+  if (!s) return '…'
+  return s.status === 'running' && subRemaining.value <= 0 ? 'ended' : s.status
+})
+
+function hms(ms: number) {
+  const total = Math.ceil(Math.abs(ms) / 1000)
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const sec = total % 60
+  return `${ms < 0 ? '−' : ''}${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
+}
+
 function sinceTime(iso?: string) {
   return iso ? clockTime(Date.parse(iso)) : '—'
 }
@@ -524,6 +656,7 @@ function accentFor(kind?: string) {
       <nav class="tabs">
         <button :class="{ active: tab === 'live' }" @click="tab = 'live'">Live</button>
         <button :class="{ active: tab === 'songs' }" @click="tab = 'songs'">Song Requests</button>
+        <button :class="{ active: tab === 'subathon' }" @click="tab = 'subathon'">Subathon</button>
         <button :class="{ active: tab === 'settings' }" @click="tab = 'settings'">Alert Settings</button>
       </nav>
       <div class="pills">
@@ -852,6 +985,135 @@ function accentFor(kind?: string) {
               <span class="sq-meta">requested by {{ song.user }}</span>
             </span>
             <span class="amount">{{ duration(song.duration_s) }}</span>
+          </li>
+        </ul>
+      </section>
+    </div>
+
+    <div v-show="tab === 'subathon'" class="grid">
+      <section class="card">
+        <h2>
+          Subathon
+          <span class="status inline" :class="subShownStatus === 'running' ? 'open' : subShownStatus === 'paused' ? '' : 'closed'">
+            {{ subShownStatus }}
+          </span>
+        </h2>
+        <p class="death-count sub-clock">{{ hms(subRemaining) }}</p>
+        <p v-if="store.subathon?.title" class="hint">{{ store.subathon.title }}</p>
+        <dl class="facts">
+          <dt>Elapsed</dt>
+          <dd>{{ hms(subElapsed) }}</dd>
+          <dt>Subs</dt>
+          <dd>{{ store.subathon?.subs ?? 0 }}</dd>
+          <dt>Time added</dt>
+          <dd>{{ hms(store.subathon?.added_ms ?? 0) }}</dd>
+          <dt>Cap</dt>
+          <dd>
+            {{ store.subathon?.rules.cap_s ? hms(store.subathon.rules.cap_s * 1000) + ' total' : 'none' }}
+          </dd>
+        </dl>
+        <div class="row">
+          <button v-if="store.subathon?.status === 'paused'" class="primary" @click="subCall('resume')">
+            Resume
+          </button>
+          <button v-else :disabled="subShownStatus !== 'running'" @click="subCall('pause')">Pause</button>
+          <button :disabled="!subLive" @click="endSubathon">End</button>
+          <!-- Ended leaves the final time on screen until you take it down. -->
+          <button :disabled="store.subathon?.status === 'idle'" @click="subCall('clear')">
+            Hide overlay
+          </button>
+        </div>
+        <div class="row">
+          <!-- Manual fixes: they move the clock but don't count as subs. -->
+          <button class="icon" :disabled="!subLive" @click="subCall('adjust', { seconds: -300 })">−5m</button>
+          <button class="icon" :disabled="!subLive" @click="subCall('adjust', { seconds: -60 })">−1m</button>
+          <button class="icon" :disabled="!subLive" @click="subCall('adjust', { seconds: 60 })">+1m</button>
+          <button class="icon" :disabled="!subLive" @click="subCall('adjust', { seconds: 300 })">+5m</button>
+          <button class="icon" :disabled="!subLive" @click="subCall('adjust', { seconds: 900 })">+15m</button>
+        </div>
+        <p class="status">
+          {{ subStatus || 'OBS source: localhost:8000/overlay/subathon (640 × 300)' }}
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>Start</h2>
+        <label class="field">
+          <span>Game</span>
+          <input v-model="subTitle" maxlength="60" placeholder="the new release" />
+        </label>
+        <div class="row">
+          <label class="field">
+            <span>Hours</span>
+            <input v-model.number="subHours" type="number" min="0" max="168" />
+          </label>
+          <label class="field">
+            <span>Minutes</span>
+            <input v-model.number="subMinutes" type="number" min="0" max="59" />
+          </label>
+        </div>
+        <div class="row">
+          <button class="primary" @click="startSubathon">
+            {{ subLive ? 'Start over' : 'Start subathon' }}
+          </button>
+          <!-- Renames the running one without touching the clock. -->
+          <button :disabled="!subLive" @click="subCall('rules', { title: subTitle })">Rename</button>
+        </div>
+        <p class="hint">
+          Subs, resubs and every gifted sub add time automatically. Test alerts never do.
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>Rules</h2>
+        <div class="row">
+          <label class="field">
+            <span>Tier 1 / Prime (min)</span>
+            <input v-model.number="subRules.tier1" type="number" min="0" step="0.5" />
+          </label>
+          <label class="field">
+            <span>Tier 2 (min)</span>
+            <input v-model.number="subRules.tier2" type="number" min="0" step="0.5" />
+          </label>
+          <label class="field">
+            <span>Tier 3 (min)</span>
+            <input v-model.number="subRules.tier3" type="number" min="0" step="0.5" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Cap: longest it can run in total, in hours (0 = no cap)</span>
+          <input v-model.number="subRules.capHours" type="number" min="0" step="0.5" />
+        </label>
+        <div class="row">
+          <button class="primary" @click="saveSubRules">Save rules</button>
+        </div>
+        <label class="field">
+          <span>Credit a missed sub (backend was down, etc.)</span>
+          <input v-model="subCreditUser" maxlength="25" placeholder="viewer name" />
+        </label>
+        <div class="row">
+          <button :disabled="!subLive" @click="creditSub(1)">+ Tier 1</button>
+          <button :disabled="!subLive" @click="creditSub(2)">+ Tier 2</button>
+          <button :disabled="!subLive" @click="creditSub(3)">+ Tier 3</button>
+        </div>
+      </section>
+
+      <section class="card wide">
+        <h2>
+          Offerings
+          <span class="status inline">last {{ store.subathon?.log.length ?? 0 }}</span>
+        </h2>
+        <p v-if="!store.subathon?.log.length" class="status">No subs yet.</p>
+        <ul class="feed">
+          <li v-for="entry in store.subathon?.log ?? []" :key="entry.id">
+            <span class="time">{{ clockTime(entry.at) }}</span>
+            <span class="tag" :style="{ color: entry.kind === 'manual' ? '#6272a4' : '#bd93f9', borderColor: entry.kind === 'manual' ? '#6272a4' : '#bd93f9' }">
+              {{ entry.kind === 'manual' ? 'manual' : `${entry.kind} t${entry.tier}` }}
+            </span>
+            <span class="text">
+              {{ entry.user }}<template v-if="entry.capped"> · capped</template>
+            </span>
+            <span class="amount">{{ entry.seconds >= 0 ? '+' : '' }}{{ hms(entry.seconds * 1000) }}</span>
           </li>
         </ul>
       </section>
@@ -1341,6 +1603,10 @@ button:disabled:hover {
   border: 1px solid;
   border-radius: 3px;
   text-transform: uppercase;
+}
+
+.sub-clock {
+  font-variant-numeric: tabular-nums;
 }
 
 .death-count {

@@ -78,3 +78,8 @@ backend/ledger.db-journal
 # mid-stream doesn't lose the queue. Machine-local state.
 backend/songs.json
 backend/songs.json.tmp
+
+# Subathon timer: when it ends, the rules and the recent subs. Machine-local
+# state, saved so a restart mid-subathon doesn't lose the clock.
+backend/subathon.json
+backend/subathon.json.tmp

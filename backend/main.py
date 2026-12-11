@@ -25,6 +25,7 @@ from mnm import DeathWatcher
 from obs_backup import backup as backup_obs_config
 from songs import SongQueue
 from spotify import SpotifyWatcher
+from subathon import Subathon
 from twitch import ChatLine, TwitchAlerts
 from zones import ZoneWatcher
 
@@ -535,7 +536,10 @@ class ConnectionManager:
         # GET /api/songs on connect rather than replaying stale queue snapshots.
         # `spotify` (what the desktop app is playing) likewise: a replayed
         # track change would show a song that finished minutes ago.
-        if message.get("type") not in ("config", "panic", "deaths", "songs", "spotify") and not message.get("test"):
+        # `subathon` (the timer) is state as well; GET /api/subathon on connect.
+        if message.get("type") not in (
+            "config", "panic", "deaths", "songs", "spotify", "subathon"
+        ) and not message.get("test"):
             self._seq += 1
             # `at` is stamped here rather than in the browser so a restored row
             # shows when the event happened, not when the page loaded it.
@@ -571,10 +575,31 @@ def _reward_lookup(reward_id: str) -> RewardConfig | None:
     return config.rewards.get(reward_id)
 
 
+subathon = Subathon(manager.broadcast)
+
+
+async def _twitch_broadcast(message: dict) -> None:
+    """Twitch's alerts, plus a tap for the subathon timer.
+
+    Every sub and resub already becomes an alert here, carrying its tier as
+    `amount`, so this is the one place to notice them -- twitch.py stays
+    ignorant of subathons, the way songs.py is of Spotify. Only real Twitch
+    events pass through this function: the dashboard's test alerts come in
+    over /ws and never reach it, so testing an alert can't add time.
+
+    Gift subs need nothing extra: Twitch sends one channel.subscribe per
+    recipient, so a 5-gift bomb arrives here as five subs.
+    """
+    await manager.broadcast(message)
+    kind = message.get("kind")
+    if message.get("type") == "alert" and kind in ("sub", "resub"):
+        await subathon.on_sub(message.get("user") or "someone", message.get("amount") or 1, kind)
+
+
 # The chat callbacks are lambdas because chat_commands is defined further down:
 # they look it up when a message arrives, by which time it exists.
 twitch_alerts = TwitchAlerts(
-    manager.broadcast,
+    _twitch_broadcast,
     _reward_lookup,
     on_chat=lambda line: chat_commands.handle(line),
     on_chat_delete=lambda message_id: chat_commands.handle_delete(message_id),
@@ -834,6 +859,100 @@ async def chat_test_delete(message_id: str):
     """Pretend a mod deleted a chat message."""
     await chat_commands.handle_delete(message_id)
     return song_queue.state()
+
+
+# --- subathon timer -----------------------------------------------------------
+# Each control answers with the new state, and broadcasts it too, so the
+# dashboard that pressed the button and the overlay both follow along.
+DAY_S = 24 * 3600
+
+
+class SubathonStartBody(BaseModel):
+    # The game it's for, shown on the overlay. Viewer-facing, so capped.
+    title: str = Field(default="", max_length=60)
+    minutes: int = Field(ge=1, le=7 * 24 * 60)
+
+
+class SubathonAdjustBody(BaseModel):
+    # Either direction: + for time you promised, - to undo a mistake.
+    seconds: int = Field(ge=-DAY_S, le=DAY_S)
+
+
+class SubathonCreditBody(BaseModel):
+    # For subs the backend never saw (it was down, or Twitch dropped one).
+    # Runs the same path a real sub does, so it obeys the cap and flares.
+    tier: int = Field(default=1, ge=1, le=3)
+    user: str = Field(default="dashboard", min_length=1, max_length=25)
+    count: int = Field(default=1, ge=1, le=100)
+
+
+class SubathonRulesBody(BaseModel):
+    # All optional: the dashboard sends only what changed.
+    title: str | None = Field(default=None, max_length=60)
+    tier1_s: int | None = Field(default=None, ge=0, le=DAY_S)
+    tier2_s: int | None = Field(default=None, ge=0, le=DAY_S)
+    tier3_s: int | None = Field(default=None, ge=0, le=DAY_S)
+    cap_s: int | None = Field(default=None, ge=0, le=30 * DAY_S)
+
+
+@app.get("/api/subathon")
+async def get_subathon():
+    return subathon.snapshot()
+
+
+@app.post("/api/subathon/start")
+async def start_subathon(body: SubathonStartBody):
+    await subathon.start(body.title.strip(), body.minutes * 60)
+    return subathon.snapshot()
+
+
+@app.post("/api/subathon/pause")
+async def pause_subathon():
+    if not await subathon.pause():
+        raise HTTPException(status_code=409, detail="not running")
+    return subathon.snapshot()
+
+
+@app.post("/api/subathon/resume")
+async def resume_subathon():
+    if not await subathon.resume():
+        raise HTTPException(status_code=409, detail="not paused")
+    return subathon.snapshot()
+
+
+@app.post("/api/subathon/stop")
+async def stop_subathon():
+    await subathon.stop()
+    return subathon.snapshot()
+
+
+@app.post("/api/subathon/clear")
+async def clear_subathon():
+    await subathon.clear()
+    return subathon.snapshot()
+
+
+@app.post("/api/subathon/adjust")
+async def adjust_subathon(body: SubathonAdjustBody):
+    if await subathon.add(body.seconds, "dashboard", "manual") is None:
+        raise HTTPException(status_code=409, detail="no subathon running")
+    return subathon.snapshot()
+
+
+@app.post("/api/subathon/credit")
+async def credit_subathon(body: SubathonCreditBody):
+    for _ in range(body.count):
+        if await subathon.on_sub(body.user, body.tier) is None:
+            raise HTTPException(status_code=409, detail="no subathon running")
+    return subathon.snapshot()
+
+
+@app.post("/api/subathon/rules")
+async def subathon_rules(body: SubathonRulesBody):
+    changes = body.model_dump(exclude_none=True)
+    title = changes.pop("title", None)
+    await subathon.set_rules(title.strip() if title is not None else None, **changes)
+    return subathon.snapshot()
 
 
 # --- widget settings endpoints (Phase 8) ------------------------------------

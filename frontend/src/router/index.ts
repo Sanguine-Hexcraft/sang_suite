@@ -6,6 +6,7 @@ import DeathOverlay from '../views/DeathOverlay.vue'
 import ZoneOverlay from '../views/ZoneOverlay.vue'
 import SongOverlay from '../views/SongOverlay.vue'
 import SpotifyOverlay from '../views/SpotifyOverlay.vue'
+import SubathonOverlay from '../views/SubathonOverlay.vue'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -26,6 +27,9 @@ const router = createRouter({
     // Spotify now-playing (Phase 14b): display only. The sound is the desktop
     // app's, so this page has no audio of its own.
     { path: '/overlay/spotify', component: SpotifyOverlay },
+    // Subathon countdown: display only, like Spotify. Its own source so it
+    // can sit on the launch-day scene and nowhere else.
+    { path: '/overlay/subathon', component: SubathonOverlay },
   ],
 })
 
