@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from announcer import Announcer
 from chat import ChatBot
 from commands import ChatCommands
 from ledger import LedgerIngester
@@ -175,8 +176,30 @@ class ChatConfig(BaseModel):
     ]
 
 
+class AnnounceConfig(BaseModel):
+    """The bot's timed chat announcements (announcer.py)."""
+
+    # The subathon pitch: tier times and time left, built from the live
+    # timer. Only ever posts while a subathon is running or paused, so it can
+    # stay on between subathons.
+    subathon: bool = True
+    # A limited-time offer. Off by default and switched off from the dashboard
+    # when the offer expires; the text is editable there too.
+    offer: bool = False
+    offer_text: str = Field(
+        default=(
+            "Gift a sub to get the Corruption Harvester pet! And just watching "
+            "the stream can drop the Caged Hatchling back attachment."
+        ),
+        max_length=500,  # Twitch's cap on one chat message
+    )
+    # Each message posts once per interval; the two are offset by half of it.
+    interval_min: int = Field(default=30, ge=10, le=240)
+
+
 class Config(BaseModel):
     alerts: AlertConfig = AlertConfig()
+    announce: AnnounceConfig = AnnounceConfig()
     chat: ChatConfig = ChatConfig()
     # A new top-level key, so an existing config.json without it still loads
     # and gets these defaults -- unlike adding to `kinds`, which the file
@@ -368,7 +391,10 @@ async def lifespan(app: FastAPI):
         spotify_watcher.start()
     except Exception as exc:
         print(f"[spotify] Startup failed, now-playing disabled: {exc}")
+    # After chat_bot.start(): it only ever posts through the bot.
+    announcer.start()
     yield
+    await announcer.stop()
     await spotify_watcher.stop()
     await death_watcher.stop()
     await ledger_ingester.stop()
@@ -631,6 +657,13 @@ spotify_watcher = SpotifyWatcher(
         song_queue.now.request_id if song_queue.now and not song_queue.paused else None
     ),
     queue_idle=lambda: song_queue.now is None and not song_queue.paused,
+)
+# Lambdas again, so a dashboard save is seen on the very next slot.
+announcer = Announcer(
+    chat_bot.send,
+    lambda: config.announce,
+    subathon.announcement,
+    chat_bot.is_live,
 )
 chat_commands = ChatCommands(
     song_queue,
@@ -953,6 +986,50 @@ async def subathon_rules(body: SubathonRulesBody):
     title = changes.pop("title", None)
     await subathon.set_rules(title.strip() if title is not None else None, **changes)
     return subathon.snapshot()
+
+
+# --- timed chat announcements -------------------------------------------------
+class AnnounceSettingsBody(BaseModel):
+    # All optional: the dashboard sends one change at a time.
+    subathon: bool | None = None
+    offer: bool | None = None
+    offer_text: str | None = Field(default=None, max_length=500)
+    interval_min: int | None = Field(default=None, ge=10, le=240)
+
+
+@app.post("/api/announce/settings")
+async def announce_settings(body: AnnounceSettingsBody):
+    """Switch announcements on/off or edit the offer text.
+
+    Its own endpoint, not a whole-config PUT, for the same reason as
+    /api/songs/settings: the settings tab's draft is cloned at page load and
+    would undo a switch flipped since.
+    """
+    global config
+    changes = body.model_dump(exclude_none=True)
+    if changes:
+        config = config.model_copy(
+            update={"announce": config.announce.model_copy(update=changes)}
+        )
+        save_config(config)
+        await manager.broadcast({"type": "config", "config": config.model_dump()})
+    return config.announce
+
+
+class AnnounceNowBody(BaseModel):
+    which: Literal["subathon", "offer"]
+
+
+@app.post("/api/announce/now")
+async def announce_now(body: AnnounceNowBody):
+    """Post one announcement right away, whatever its switch says and
+    whether or not the channel is live -- you pressed the button."""
+    if not chat_bot.ready:
+        raise HTTPException(status_code=503, detail="bot not connected")
+    sent, detail = await announcer.post(body.which, force=True)
+    if not sent:
+        raise HTTPException(status_code=409 if detail == "nothing to post" else 502, detail=detail)
+    return {"text": detail}
 
 
 # --- widget settings endpoints (Phase 8) ------------------------------------

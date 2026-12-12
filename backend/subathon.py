@@ -40,6 +40,16 @@ Broadcast = Callable[[dict], Awaitable[None]]
 Status = Literal["idle", "running", "paused", "ended"]
 
 
+def _spoken(seconds: float) -> str:
+    """75 min -> "1h 15m", 15 min -> "15 min": how a person would say it in
+    chat, not a clock face."""
+    mins = round(seconds / 60)
+    h, m = divmod(mins, 60)
+    if not h:
+        return f"{m} min"
+    return f"{h}h {m:02d}m" if m else f"{h}h"
+
+
 @dataclass
 class Rules:
     """What a sub is worth, and how long the whole thing may run.
@@ -297,6 +307,25 @@ class Subathon:
         self.log = [entry, *self.log][:LOG_LIMIT]
         await self._changed()
         return entry
+
+    # --- the bot's announcement -----------------------------------------------
+    def announcement(self) -> str | None:
+        """The chat line the bot posts on a timer, or None when there's no
+        subathon to talk about. Built from the live rules and clock, so it can
+        never advertise a tier amount you've since changed."""
+        now = time.time()
+        self._settle(now)
+        if self.status not in ("running", "paused"):
+            return None
+        r = self.rules
+        what = f"a {self.title} subathon" if self.title else "a subathon"
+        left = _spoken(self._remaining_at(now))
+        clock = f"{left} left on the timer" + (" (paused)" if self.status == "paused" else "")
+        return (
+            f"⏳ It's {what}! Every sub adds time to the clock: "
+            f"Tier 1/Prime +{_spoken(r.tier1_s)}, Tier 2 +{_spoken(r.tier2_s)}, "
+            f"Tier 3 +{_spoken(r.tier3_s)}. Gifted subs count too. {clock}."
+        )
 
     async def on_sub(self, user: str, tier: int, kind: Literal["sub", "resub"] = "sub") -> dict | None:
         """A sub from Twitch (or credited by hand from the dashboard)."""

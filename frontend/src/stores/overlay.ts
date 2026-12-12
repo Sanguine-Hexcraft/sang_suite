@@ -175,6 +175,13 @@ export interface AppConfig {
     volume: number // 0–1, peak gain of the alert jingle
     kinds: Record<string, AlertKindConfig>
   }
+  // The bot's timed chat announcements, AnnounceConfig in main.py.
+  announce: {
+    subathon: boolean // the subathon pitch, only while one is running
+    offer: boolean // the limited-time offer
+    offer_text: string
+    interval_min: number // each message posts once per interval
+  }
   // Song request rules (Phase 13), SongConfig in main.py.
   songs: {
     enabled: boolean

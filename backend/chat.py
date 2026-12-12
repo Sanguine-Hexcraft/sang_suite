@@ -105,6 +105,24 @@ class ChatBot:
             self._twitch = None
         self._channel_user_id = None
 
+    async def is_live(self) -> bool:
+        """Is the channel streaming right now?
+
+        Get Streams needs no scope, so the bot's own token can ask. It lists
+        only live streams: an offline channel comes back empty. Any failure
+        counts as "not live", because the only caller is the announcer and a
+        missed announcement is harmless where one posted to an offline chat
+        isn't.
+        """
+        if not self.ready:
+            return False
+        assert self._twitch and self._channel_user_id
+        try:
+            return await first(self._twitch.get_streams(user_id=[self._channel_user_id])) is not None
+        except Exception as exc:
+            print(f"[chat] couldn't check whether the channel is live: {exc!r}")
+            return False
+
     # --- sending ------------------------------------------------------------
     def _rate_limited(self) -> bool:
         """Forget sends older than the window; full if RATE_LIMIT remain."""

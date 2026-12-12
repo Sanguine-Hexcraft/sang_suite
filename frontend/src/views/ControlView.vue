@@ -585,6 +585,43 @@ function saveSubRules() {
   })
 }
 
+// --- the bot's timed announcements ------------------------------------------
+// Switches save the moment they're flipped. The offer text is a local copy
+// with its own Save button: any config push (a switch flipped in another
+// tab, a song volume change) only refreshes it when the saved text itself
+// changed, so your typing isn't overwritten mid-edit.
+const offerText = ref('')
+const announceStatus = ref('')
+
+watch(
+  () => store.config?.announce?.offer_text,
+  (text) => {
+    if (text !== undefined) offerText.value = text
+  },
+  { immediate: true },
+)
+
+async function announceCall(path: string, body: object) {
+  announceStatus.value = ''
+  try {
+    const res = await fetch(`/api/announce/${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      announceStatus.value = typeof data.detail === 'string' ? data.detail : `error: ${res.status}`
+    } else if (path === 'now') {
+      announceStatus.value = `posted: ${data.text}`
+    } else {
+      announceStatus.value = 'saved'
+    }
+  } catch (e) {
+    announceStatus.value = `network error: ${e}`
+  }
+}
+
 function creditSub(tier: number) {
   void subCall('credit', { tier, user: subCreditUser.value.trim() || 'dashboard' })
 }
@@ -1098,6 +1135,48 @@ function accentFor(kind?: string) {
         </div>
       </section>
 
+      <section class="card">
+        <h2>Chat Announcements</h2>
+        <p class="hint">
+          Posted by the bot, each every {{ store.config?.announce?.interval_min ?? 30 }} minutes,
+          a quarter-hour apart. Only while you're live.
+        </p>
+        <!-- One-way bound, like the song search box: shows what the backend
+             confirmed, not what was clicked. -->
+        <label class="check">
+          <input
+            type="checkbox"
+            :checked="store.config?.announce?.subathon"
+            @change="announceCall('settings', { subathon: ($event.target as HTMLInputElement).checked })"
+          />
+          <span>Subathon: tier times and time left (only while a subathon runs)</span>
+        </label>
+        <label class="check">
+          <input
+            type="checkbox"
+            :checked="store.config?.announce?.offer"
+            @change="announceCall('settings', { offer: ($event.target as HTMLInputElement).checked })"
+          />
+          <span>Offer (untick when it expires)</span>
+        </label>
+        <label class="field">
+          <span>Offer text</span>
+          <textarea v-model="offerText" maxlength="500" rows="3" />
+        </label>
+        <div class="row">
+          <button
+            :disabled="offerText === store.config?.announce?.offer_text"
+            @click="announceCall('settings', { offer_text: offerText })"
+          >
+            Save text
+          </button>
+          <!-- Real posts to chat, ignoring the switches and the live check. -->
+          <button @click="announceCall('now', { which: 'subathon' })">Post subathon now</button>
+          <button @click="announceCall('now', { which: 'offer' })">Post offer now</button>
+        </div>
+        <p class="status">{{ announceStatus || '—' }}</p>
+      </section>
+
       <section class="card wide">
         <h2>
           Offerings
@@ -1447,7 +1526,8 @@ fieldset.sources legend {
 }
 
 input,
-select {
+select,
+textarea {
   font: inherit;
   font-size: 14px;
   color: var(--text);
@@ -1468,8 +1548,13 @@ input[type='range'] {
   accent-color: var(--accent);
 }
 
+textarea {
+  resize: vertical;
+}
+
 input:focus,
-select:focus {
+select:focus,
+textarea:focus {
   outline: none;
   border-color: var(--accent);
 }
