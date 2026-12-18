@@ -15,7 +15,7 @@ const TEST_HOLD_MS = 6000
 // The flare's length (see the CSS). Deaths closer together than this share
 // one flare and one bell rather than stacking tolls on top of each other --
 // a reconnect replays every missed death back to back, and two deaths can
-// land in the same 2 s poll.
+// land in the same batch of file changes.
 const FLARE_MS = 1800
 let lastFlareAt = -Infinity
 

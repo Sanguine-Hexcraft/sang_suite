@@ -1,12 +1,12 @@
 """Monsters & Memories Ledger ingester.
 
-mnm.py reads the Ledger for one thing, deaths. This reads all of it -- loot,
+deaths.py reads the Ledger for one thing, deaths. This reads all of it -- loot,
 coin, harvests, trades, level-ups, party comings and goings -- and keeps every
 event in SQLite (backend/ledger.db, gitignored), so stats and recaps become
 queries, and the history outlives whatever the game prunes from
 Ledger/Archive/.
 
-What the files hold (see mnm.py for the layout and the basic `fNN` keys):
+What the files hold (see deaths.py for the layout and the basic `fNN` keys):
 
     f01  action code, "act_NN" -- KINDS below names the ones we know
     f02  a ref ("ref_12345"), a plain name, or "name_" + base64 of one
@@ -26,6 +26,9 @@ Two traps that shape the schema:
     day file -- and the game rewrites each file whole while you play. So rows
     are keyed by a hash of the event itself, and re-reading a file is just an
     INSERT OR IGNORE of everything in it.
+
+Like deaths.py, nothing here polls: game.py calls `refresh` with the files the
+kernel says changed.
 """
 
 import asyncio
@@ -39,10 +42,12 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from mnm import Broadcast, _parse_time, find_settings_dir
+from .deaths import Broadcast, _parse_time
 
-POLL_SECONDS = 2.0
-DB_PATH = Path(__file__).with_name("ledger.db")
+# Relative to the settings root, Archive/ included.
+LEDGER_GLOB = "*/*/Ledger/**/*.json"
+# Gitignored, in backend/ beside the rest of the machine-local state.
+DB_PATH = Path(__file__).resolve().parents[2] / "ledger.db"
 
 KINDS = {
     "act_01": "level_up",
@@ -213,10 +218,10 @@ def _describe(row: dict) -> str:
 
 
 class LedgerIngester:
-    """Polls every Ledger file and copies new events into SQLite.
+    """Copies new events from changed Ledger files into SQLite.
 
-    Owns the database: one connection, guarded by a lock, because polls run in
-    a worker thread while API reads come from the event loop. New events of an
+    Owns the database: one connection, guarded by a lock, because ingests run
+    in a worker thread while API reads come from the event loop. New events of an
     ANNOUNCE kind are broadcast as `type: "ledger"` messages.
     """
 
@@ -226,36 +231,44 @@ class LedgerIngester:
         self._db.row_factory = sqlite3.Row
         self._db.executescript(SCHEMA)
         self._lock = threading.Lock()
-        self._task: asyncio.Task | None = None
         self._settings_dir: Path | None = None
-        # path -> mtime it was last ingested at, so a quiet poll reads nothing.
+        # path -> mtime it was last ingested at, so a repeat event reads nothing.
         self._mtimes: dict[Path, float] = {}
         # When the first scan finished. Rows older than this predate the
         # watcher and are never announced -- see _announce.
         self._watch_from: datetime | None = None
 
     # --- ingesting ------------------------------------------------------------
-    def _scan(self) -> list[dict]:
-        """Ingest every Ledger file that changed. Returns the rows that were new."""
-        # Re-discovered each pass for the same reason as DeathWatcher: an update
-        # can leave a dead prefix behind that still "exists".
-        settings_dir = find_settings_dir()
-        if settings_dir is None:
-            return []
+    def _scan(self, settings_dir: Path | None, paths: set[Path] | None) -> tuple[list[dict], set[Path]]:
+        """Ingest the Ledger files in `paths`, or every one if it's None.
+
+        Returns the rows that were new and the files that wouldn't parse.
+        """
         if settings_dir != self._settings_dir:
-            print(f"[ledger] Watching {settings_dir}")
             self._settings_dir = settings_dir
             self._mtimes.clear()
+            paths = None
+        if settings_dir is None:
+            return [], set()
+        if paths is None:
+            paths = set(settings_dir.glob(LEDGER_GLOB))
         added: list[dict] = []
-        for path in settings_dir.glob("*/*/Ledger/**/*.json"):
+        failed: set[Path] = set()
+        for path in paths:
             try:
                 mtime = path.stat().st_mtime
                 if self._mtimes.get(path) == mtime:
                     continue
                 data = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                # Deleted (the game pruning its archive). Its rows stay in the
+                # database: outliving the game's pruning is the point.
+                self._mtimes.pop(path, None)
+                continue
             except (OSError, ValueError):
-                # Gone, or caught mid-rewrite: leave the mtime unrecorded so the
-                # next poll tries again.
+                # Caught mid-rewrite: leave the mtime unrecorded so the retry
+                # reads it again.
+                failed.add(path)
                 continue
             events = data.get("c01", []) if isinstance(data, dict) else []
             rows = [r for r in (_decode(path, e) for e in events) if r is not None]
@@ -266,29 +279,26 @@ class LedgerIngester:
                     if self._db.execute(INSERT, row).rowcount:
                         added.append(dict(zip(COLUMNS, row)))
             self._mtimes[path] = mtime
-        return added
+        return added, failed
 
-    async def _run(self) -> None:
-        while True:
-            try:
-                added = await asyncio.to_thread(self._scan)
-                if self._watch_from is None:
-                    # The first pass is the backfill: everything already on
-                    # disk, none of it news. A restart must not replay it.
-                    self._watch_from = datetime.now(timezone.utc)
-                    print(f"[ledger] Ingested {len(added)} existing events")
-                elif added:
-                    await self._announce(added)
-            except Exception as exc:  # never let one bad pass kill the loop
-                print(f"[ledger] Poll failed: {exc}")
-            await asyncio.sleep(POLL_SECONDS)
+    async def refresh(self, settings_dir: Path | None, paths: set[Path] | None = None) -> tuple[list[dict], set[Path]]:
+        """Ingest changed Ledger files (None: all). Returns (new rows, failures)."""
+        added, failed = await asyncio.to_thread(self._scan, settings_dir, paths)
+        if self._watch_from is None:
+            # The first refresh is the backfill: everything already on disk,
+            # none of it news. A restart must not replay it.
+            self._watch_from = datetime.now(timezone.utc)
+            print(f"[ledger] Ingested {len(added)} existing events")
+        elif added:
+            await self._announce(added)
+        return added, failed
 
     async def _announce(self, rows: list[dict]) -> None:
         for row in sorted(rows, key=lambda r: r["at"]):
             # Mirrors are the Social copy of a Character event, already
             # announced (or about to be) from the Character file. The time check
             # covers a file caught mid-write by the first pass: its rows arrive
-            # a poll late, but they predate the watcher, so they're history.
+            # a retry late, but they predate the watcher, so they're history.
             if (
                 row["kind"] not in ANNOUNCE
                 or row["mirror"]
@@ -308,18 +318,9 @@ class LedgerIngester:
                 message["type"] = "ledger"
             await self._broadcast(message)
 
-    def start(self) -> None:
-        self._task = asyncio.create_task(self._run())
-
-    async def stop(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
-        self._db.close()
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
 
     # --- querying -------------------------------------------------------------
     def _query(self, sql: str, args: tuple = ()) -> list[dict]:

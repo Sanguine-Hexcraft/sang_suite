@@ -15,6 +15,9 @@ one, so a log that shrinks or changes inode is read again from the top.
 
 Display names and lore lines live in zones.json next to this file, re-read on
 every zone change so an edit shows up on the next zone without a restart.
+
+game.py calls `refresh` whenever the kernel reports Player.log written to.
+While you play that's constant, so game.py batches the events first.
 """
 
 import asyncio
@@ -22,9 +25,8 @@ import json
 import re
 from pathlib import Path
 
-from mnm import Broadcast, find_settings_dir
+from .deaths import Broadcast
 
-POLL_SECONDS = 1.0
 ZONES_PATH = Path(__file__).with_name("zones.json")
 
 _START = re.compile(r"\[Client\]\[ZONE\] Start zoning process to (\S+)")
@@ -52,7 +54,6 @@ class ZoneWatcher:
 
     def __init__(self, broadcast: Broadcast):
         self._broadcast = broadcast
-        self._task: asyncio.Task | None = None
         self._log: Path | None = None
         # Where we are in the log: (inode, byte offset), plus any trailing
         # partial line, held until the game finishes writing it.
@@ -62,6 +63,9 @@ class ZoneWatcher:
         # Zone named by "Start zoning", waiting for the loading screen to go.
         self._pending: str | None = None
         self.current: str | None = None
+        # Until the first read of a log, reads are history: a restart mustn't
+        # replay a day of zoning.
+        self._primed = False
 
     def snapshot(self) -> dict:
         return {
@@ -70,10 +74,10 @@ class ZoneWatcher:
         }
 
     # --- reading ----------------------------------------------------------------
-    def _read_new(self) -> list[str]:
+    def _read_new(self, settings_dir: Path | None) -> list[str]:
         """Complete lines appended since the last call."""
-        settings_dir = find_settings_dir()
         if settings_dir is None:
+            self._log = None
             return []
         log = settings_dir / "Player.log"
         if log != self._log:
@@ -106,33 +110,16 @@ class ZoneWatcher:
                 self.current, self._pending = self._pending, None
         return entered
 
-    async def _run(self) -> None:
-        # The first read of the log only learns where we are now: a restart
-        # mustn't replay a day of zoning. "Read", not "pass": until a log turns
-        # up, passes read nothing, and the first one that does is still history.
-        primed = False
-        while True:
-            try:
-                entered = self._zone_ins(await asyncio.to_thread(self._read_new))
-                if primed:
-                    for zone in entered:
-                        info = zone_info(zone)
-                        await self._broadcast(
-                            {"type": "zone", **info, "text": f"Entered {info['name']}"}
-                        )
-                primed = self._inode is not None
-            except Exception as exc:  # never let one bad pass kill the loop
-                print(f"[zones] Poll failed: {exc}")
-            await asyncio.sleep(POLL_SECONDS)
-
-    def start(self) -> None:
-        self._task = asyncio.create_task(self._run())
-
-    async def stop(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+    async def refresh(self, settings_dir: Path | None) -> bool:
+        """Read what Player.log gained. Returns whether a zone-in was announced."""
+        entered = self._zone_ins(await asyncio.to_thread(self._read_new, settings_dir))
+        announced = False
+        if self._primed:
+            for zone in entered:
+                info = zone_info(zone)
+                await self._broadcast({"type": "zone", **info, "text": f"Entered {info['name']}"})
+                announced = True
+        # "Read", not "call": until a log turns up, reads find nothing, and the
+        # first one that does is still history.
+        self._primed = self._inode is not None
+        return announced

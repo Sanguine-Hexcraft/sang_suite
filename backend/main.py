@@ -5,13 +5,12 @@ import time
 from collections import deque
 
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
 import simpleobsws
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -21,14 +20,12 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from announcer import Announcer
 from chat import ChatBot
 from commands import ChatCommands
-from ledger import LedgerIngester
-from mnm import DeathWatcher
+from games import mnm
 from obs_backup import backup as backup_obs_config
 from songs import SongQueue
 from spotify import SpotifyWatcher
 from subathon import Subathon
 from twitch import ChatLine, TwitchAlerts
-from zones import ZoneWatcher
 
 
 # --- config -----------------------------------------------------------------
@@ -87,7 +84,7 @@ DEFAULT_KINDS = {
     # next to the four Twitch-money events.
     "redeem": AlertKindConfig(label="REDEEMED", accent="#3ddc97", sound="levelup"),
     "raid": AlertKindConfig(label="INCOMING RAID", accent="#ff7a00", sound="raid"),
-    # From the M&M Ledger (ledger.py), not Twitch. Pink, the one Dracula hue no
+    # From the M&M Ledger (games/mnm/ledger.py), not Twitch. Pink, the one Dracula hue no
     # Twitch kind is near; and the jingle finally lives up to its name.
     "level_up": AlertKindConfig(label="LEVEL UP", accent="#ff79c6", sound="levelup"),
     # Manual alerts from /control arrive with no `kind` and land here.
@@ -373,20 +370,13 @@ async def lifespan(app: FastAPI):
         await chat_bot.start()
     except Exception as exc:
         print(f"[chat] Startup failed, bot disabled: {exc}")
-    # The death counter only reads local files, so it can't fail the way Twitch
-    # can -- but it's a nice-to-have too, and gets the same guard.
+    # Game features only read local files, so they can't fail the way Twitch
+    # can -- but they're nice-to-haves too, and get the same guard. Starting
+    # one costs nothing while its game is closed: it waits on file events.
     try:
-        death_watcher.start()
+        await monsters_and_memories.start()
     except Exception as exc:
-        print(f"[deaths] Startup failed, counter disabled: {exc}")
-    try:
-        ledger_ingester.start()
-    except Exception as exc:
-        print(f"[ledger] Startup failed, ingester disabled: {exc}")
-    try:
-        zone_watcher.start()
-    except Exception as exc:
-        print(f"[zones] Startup failed, zone banner disabled: {exc}")
+        print(f"[mnm] Startup failed, M&M features disabled: {exc}")
     try:
         spotify_watcher.start()
     except Exception as exc:
@@ -396,9 +386,7 @@ async def lifespan(app: FastAPI):
     yield
     await announcer.stop()
     await spotify_watcher.stop()
-    await death_watcher.stop()
-    await ledger_ingester.stop()
-    await zone_watcher.stop()
+    await monsters_and_memories.stop()
     # Cancel the refresh if we're shutting down before it finished, so it can't
     # run against an OBS connection we're about to close.
     task = getattr(app.state, "refresh_task", None)
@@ -563,8 +551,9 @@ class ConnectionManager:
         # `spotify` (what the desktop app is playing) likewise: a replayed
         # track change would show a song that finished minutes ago.
         # `subathon` (the timer) is state as well; GET /api/subathon on connect.
+        # `mnm` (is the backend reading the game?) too; GET /api/mnm on connect.
         if message.get("type") not in (
-            "config", "panic", "deaths", "songs", "spotify", "subathon"
+            "config", "panic", "deaths", "songs", "spotify", "subathon", "mnm"
         ) and not message.get("test"):
             self._seq += 1
             # `at` is stamped here rather than in the browser so a restored row
@@ -630,9 +619,10 @@ twitch_alerts = TwitchAlerts(
     on_chat=lambda line: chat_commands.handle(line),
     on_chat_delete=lambda message_id: chat_commands.handle_delete(message_id),
 )
-death_watcher = DeathWatcher(manager.broadcast)
-ledger_ingester = LedgerIngester(manager.broadcast)
-zone_watcher = ZoneWatcher(manager.broadcast)
+# Each game is one object plus its own router (games/<game>/); main.py only
+# starts, stops and mounts it.
+monsters_and_memories = mnm.MonstersAndMemories(manager.broadcast)
+app.include_router(mnm.make_router(monsters_and_memories, manager.broadcast))
 chat_bot = ChatBot()
 # A lambda over the module-level `config`, not config.songs itself, so a save
 # from the dashboard takes effect on the very next request.
@@ -1132,50 +1122,6 @@ async def set_source_visibility(req: SourceRequest):
         )
     )
     return {"ok": True, "source": req.source, "visible": req.visible}
-
-
-# --- M&M death counter (Phase 14) ------------------------------------------
-class NudgeRequest(BaseModel):
-    delta: int = Field(ge=-10, le=10)
-
-
-@app.get("/api/deaths")
-async def get_deaths():
-    return death_watcher.snapshot()
-
-
-@app.post("/api/deaths/reset")
-async def reset_deaths():
-    """New stream: count deaths from now on."""
-    snapshot = death_watcher.reset()
-    await manager.broadcast({"type": "deaths", **snapshot})
-    return snapshot
-
-
-@app.post("/api/deaths/adjust")
-async def adjust_deaths(req: NudgeRequest):
-    """Manual correction -- e.g. -1 when the Ledger counted a death that wasn't."""
-    snapshot = death_watcher.nudge(req.delta)
-    await manager.broadcast({"type": "deaths", **snapshot})
-    return snapshot
-
-
-# --- M&M Ledger ---------------------------------------------------------------
-@app.get("/api/ledger/summary")
-async def ledger_summary(since: datetime | None = None, owner: str | None = None):
-    """Stats from `since` on -- by default, since the death counter's stream began."""
-    return ledger_ingester.summary(since or death_watcher.session_start, owner)
-
-
-@app.get("/api/ledger/recent")
-async def ledger_recent(limit: int = Query(50, ge=1, le=500), kind: str | None = None):
-    return ledger_ingester.recent(limit, kind)
-
-
-@app.get("/api/zone")
-async def get_zone():
-    """Where you are now, as of the last zone-in Player.log recorded."""
-    return zone_watcher.snapshot()
 
 
 # What a client may send for relaying. Everything the server originates

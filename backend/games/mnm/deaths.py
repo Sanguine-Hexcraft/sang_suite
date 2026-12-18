@@ -16,17 +16,18 @@ Each file is `{"c01": [event, ...], ...}` and every event is a dict of opaque
     f07  character name
 
 The game rewrites the whole file while you play rather than appending to it,
-so a read can land mid-write; a file that fails to parse is simply retried on
-the next poll.
+so a read can land mid-write; a file that fails to parse is handed back to
+game.py, which retries it shortly.
 
-Like twitch.py this knows nothing about FastAPI: main.py injects `broadcast`.
+Nothing here polls or finds the game: game.py watches the folder and calls
+`refresh` with the files that changed. Like twitch.py this knows nothing about
+FastAPI: main.py injects `broadcast`.
 """
 
 import asyncio
 import base64
 import itertools
 import json
-import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,45 +36,16 @@ from typing import Awaitable, Callable
 Broadcast = Callable[[dict], Awaitable[None]]
 
 DEATH_ACTION = "act_02"
-POLL_SECONDS = 2.0
+# Relative to the settings root: <server>/<Character>/Ledger/<file>.
+CHARACTER_GLOB = "*/*/Ledger/*_Character_*.json"
 # A saved session older than this at boot is yesterday's stream, not this one.
 # Restarting the backend mid-stream stays well inside it and keeps the count.
 SESSION_MAX_AGE = timedelta(hours=6)
 
-# Gitignored, next to this file: when the current stream started, plus any
+# Gitignored, in backend/ (not next to this file, which moved): when the current stream started, plus any
 # manual correction. The count itself is never stored -- it is recomputed from
 # the Ledger, which is what makes a restart unable to lose or double it.
-STATE_PATH = Path(__file__).with_name("deaths.json")
-
-# The umu launcher keeps one Wine prefix per install dir, and an update that
-# renames the dir leaves the old prefix behind (mnm_fnf -> mnm in Aug 2026).
-# `steamuser` only: users/<you> is a symlink to it, and globbing both would
-# count every death twice.
-_PREFIX_GLOB = "*/pfx/drive_c/users/steamuser/AppData/LocalLow/Niche Worlds Cult/Monsters and Memories"
-
-
-def find_settings_dir() -> Path | None:
-    """The M&M settings folder the game is actually using, or None.
-
-    MNM_SETTINGS_DIR (from backend/.env) wins. Otherwise pick the most recently
-    written candidate, the same rule mnm-tools uses, so a dead prefix left over
-    from an update never shadows the live one.
-    """
-    override = os.getenv("MNM_SETTINGS_DIR")
-    if override:
-        path = Path(override).expanduser()
-        return path if path.is_dir() else None
-    root = Path.home() / ".local/share/mnm"
-    candidates = [p for p in root.glob(_PREFIX_GLOB) if p.is_dir()]
-    if not candidates:
-        return None
-    return max(candidates, key=_last_written)
-
-
-def _last_written(settings_dir: Path) -> float:
-    times = [f.stat().st_mtime for f in (settings_dir / "Player.log", settings_dir / "settings.json") if f.exists()]
-    return max(times, default=settings_dir.stat().st_mtime)
-
+STATE_PATH = Path(__file__).resolve().parents[2] / "deaths.json"
 
 def _parse_time(stamp: str) -> datetime:
     # Python 3.11+ accepts the 7th fractional digit; older versions don't, and
@@ -148,11 +120,10 @@ def _deaths_in(path: Path) -> list[Death]:
 
 
 class DeathWatcher:
-    """Polls the Ledger and broadcasts each new death of the current stream."""
+    """Counts the Ledger's deaths and broadcasts each new one of this stream."""
 
     def __init__(self, broadcast: Broadcast):
         self._broadcast = broadcast
-        self._task: asyncio.Task | None = None
         self._settings_dir: Path | None = None
         # path -> (mtime it was parsed at, deaths in it). Every death is kept,
         # not just this stream's, so a reset is a re-filter, not a re-read.
@@ -160,8 +131,8 @@ class DeathWatcher:
         # Deaths already announced, so a file rewrite doesn't re-alert them.
         self._announced: set[Death] = set()
         # This stream's deaths, sorted. Rebuilt only when a file changes or the
-        # session resets, not on every 2 s poll: _files grows with every day
-        # played, and re-sorting all of it each pass would grow with it.
+        # session resets, not on every snapshot: _files grows with every day
+        # played, and re-sorting all of it each time would grow with it.
         self._session: list[Death] | None = None
         # When the watcher first scanned. Anything older happened before we
         # were watching, so it counts but never alerts -- see _announce_new.
@@ -224,28 +195,37 @@ class DeathWatcher:
         self._save_state(self.session_start, self.adjust)
         return self.snapshot()
 
-    # --- polling --------------------------------------------------------------
-    def _scan(self) -> bool:
-        """Re-parse any Ledger file that changed since the last pass.
+    # --- refreshing ------------------------------------------------------------
+    def _scan(self, settings_dir: Path | None, paths: set[Path] | None) -> tuple[bool, set[Path]]:
+        """Re-parse the Character files in `paths`, or every one if it's None.
 
-        Returns whether anything did, so a quiet poll costs no recount.
+        Returns whether anything changed (so a no-op costs no recount) and the
+        files that wouldn't parse. Work is proportional to the files that
+        changed, not to every day ever played.
         """
-        # Re-discovered every pass, not only when the cached folder vanishes:
-        # an update leaves the old prefix on disk, so "still exists" would keep
-        # us reading a dead one. It's one glob and a few stats.
-        settings_dir = find_settings_dir()
-        if settings_dir is None:
-            return False
         if settings_dir != self._settings_dir:
-            print(f"[deaths] Watching {settings_dir}")
+            # A different game folder (or none): nothing cached still applies.
             self._settings_dir = settings_dir
+            paths = None
         changed = False
-        seen: set[Path] = set()
-        for path in settings_dir.glob("*/*/Ledger/*_Character_*.json"):
-            seen.add(path)
+        if paths is None:
+            found = set(settings_dir.glob(CHARACTER_GLOB)) if settings_dir else set()
+            # Drop files that are gone, including a whole old prefix after a
+            # switch, so they stop counting.
+            for path in self._files.keys() - found:
+                del self._files[path]
+                changed = True
+            paths = found
+        failed: set[Path] = set()
+        for path in paths:
             try:
                 mtime = path.stat().st_mtime
+            except FileNotFoundError:
+                if self._files.pop(path, None) is not None:
+                    changed = True
+                continue
             except OSError:
+                failed.add(path)
                 continue
             cached = self._files.get(path)
             if cached and cached[0] == mtime:
@@ -254,34 +234,24 @@ class DeathWatcher:
                 self._files[path] = (mtime, _deaths_in(path))
                 changed = True
             except (ValueError, OSError):
-                # Most likely caught the game mid-rewrite. Leave the old entry
-                # (if any) in place and try again next poll.
-                continue
-        # Drop files that are gone, including a whole old prefix after a
-        # switch, so they stop counting.
-        for path in self._files.keys() - seen:
-            del self._files[path]
-            changed = True
+                # Most likely caught the game mid-rewrite. Keep the old entry
+                # (if any) and let the caller retry.
+                failed.add(path)
         if changed:
             self._session = None
-        return changed
+        return changed, failed
 
-    async def _run(self) -> None:
-        while True:
-            # Everything inside the try, the first pass included: a task that
-            # raises just stops, silently, and the counter with it.
-            try:
-                changed = await asyncio.to_thread(self._scan)
-                if self._watch_from is None:
-                    # The first pass only learns what's already there: a
-                    # restart mid-stream must not replay every death so far.
-                    self._watch_from = datetime.now(timezone.utc)
-                    self._announced.update(self.session_deaths())
-                elif changed:
-                    await self._announce_new()
-            except Exception as exc:  # never let one bad pass kill the loop
-                print(f"[deaths] Poll failed: {exc}")
-            await asyncio.sleep(POLL_SECONDS)
+    async def refresh(self, settings_dir: Path | None, paths: set[Path] | None = None) -> set[Path]:
+        """Take in changed Character files (None: all of them). Returns failures."""
+        changed, failed = await asyncio.to_thread(self._scan, settings_dir, paths)
+        if self._watch_from is None:
+            # The first refresh only learns what's already there: a restart
+            # mid-stream must not replay every death so far.
+            self._watch_from = datetime.now(timezone.utc)
+            self._announced.update(self.session_deaths())
+        elif changed:
+            await self._announce_new()
+        return failed
 
     async def _announce_new(self) -> None:
         deaths = self.session_deaths()
@@ -292,7 +262,7 @@ class DeathWatcher:
         self._announced.update(deaths)
         if not fresh:
             return
-        # Count each one in turn, so two deaths in one poll tick up 1, 2.
+        # Count each one in turn, so two deaths in one refresh tick up 1, 2.
         before = len(deaths) - len(fresh)
         for i, death in enumerate(fresh, start=1):
             info = death.as_dict()
@@ -307,15 +277,3 @@ class DeathWatcher:
                     "text": f"{death.character} died in {death.zone}",
                 }
             )
-
-    def start(self) -> None:
-        self._task = asyncio.create_task(self._run())
-
-    async def stop(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None

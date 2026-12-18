@@ -83,7 +83,7 @@ graph LR
     F -->|"WebSocket client :4455"| OBS["OBS WebSocket server"]
     F -->|"EventSub WebSocket"| T["Twitch"]
     F -->|"Helix API (bot)"| T
-    F -->|"polls files"| M["M&M Ledger + Player.log"]
+    F -->|"file events"| M["M&M Ledger + Player.log"]
 ```
 
 The backend is a hub. Everything that happens comes in from Twitch, from the dashboard or from the game
@@ -354,18 +354,20 @@ on a fixed timer instead of being chained on playback.
 
 ## Monsters & Memories integration
 
-Three watchers read the game's files on a short poll. None of them touches the game itself.
+Three watchers in `backend/games/mnm/` read the game's files. None of them touches the game itself, and
+none of them polls: the kernel reports each write (inotify), so with the game closed they do nothing at all.
+The M&M cards have their own tab on `/control`.
 
-- **Death counter** (`backend/mnm.py`) reads the per-character **Ledger**, the game's JSON event
+- **Death counter** (`games/mnm/deaths.py`) reads the per-character **Ledger**, the game's JSON event
   journal. `deaths.json` stores only when the stream started plus any manual correction, never the count
   itself. The count is recomputed from Ledger timestamps, so a restart can't lose or double it. A session
   older than 6 hours at startup counts as yesterday's, so the count starts over.
-- **Ledger ingester** (`backend/ledger.py`) copies *every* Ledger event into `backend/ledger.db`
+- **Ledger ingester** (`games/mnm/ledger.py`) copies *every* Ledger event into `backend/ledger.db`
   (SQLite), broadcasts your own level-ups as alerts, and serves the stats endpoints. Re-ingesting is
   always safe: rows are keyed by a hash of the event. If you delete the database, it rebuilds from
   whatever the game still has on disk.
-- **Zone banner** (`backend/zones.py`) tails `Player.log` and announces a zone once the loading screen
-  clears, not when loading starts. Display names and lore come from `backend/zones.json`, which is
+- **Zone banner** (`games/mnm/zones.py`) tails `Player.log` and announces a zone once the loading screen
+  clears, not when loading starts. Display names and lore come from `games/mnm/zones.json`, which is
   committed, editable, and re-read on every zone change.
 
 On startup each watcher quietly catches up on what's already on disk, so a backend restart mid-stream
@@ -493,10 +495,15 @@ backend/
   main.py            # the app: relay, OBS controller, routes, settings, security guards
   twitch.py          # EventSub client: follows, subs, resubs, cheers, raids, redeems
   chat.py            # the bot: sends chat via Helix as its own identity, rate-limited
-  mnm.py             # M&M Ledger watcher for the death counter
-  ledger.py          # M&M Ledger ingester: every event into SQLite, level-up alerts, stats
-  zones.py           # M&M Player.log watcher for the zone banner
-  zones.json         # zone display names and lore lines -- edit freely, re-read live
+  inotify.py         # kernel file-change events on the asyncio loop: event-driven, never polls
+  games/             # one package per game; each costs nothing while its game is closed
+    mnm/
+      game.py        # M&M coordinator: finds the game folder, owns the watches, routes changes
+      routes.py      # /api/mnm, /api/deaths, /api/ledger, /api/zone
+      deaths.py      # Ledger reader for the death counter
+      ledger.py      # Ledger ingester: every event into SQLite, level-up alerts, stats
+      zones.py       # Player.log reader for the zone banner
+      zones.json     # zone display names and lore lines -- edit freely, re-read live
   requirements.txt   # pinned dependencies
   .env.example       # configuration template
   # gitignored, created at runtime:

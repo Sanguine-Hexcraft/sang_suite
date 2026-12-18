@@ -31,7 +31,7 @@ export interface MediaEvent extends OverlayEvent {
 }
 
 // A Monsters & Memories death (Phase 14), read off the game's Ledger by
-// backend/mnm.py. `count` is absolute -- this stream's total including this
+// backend/games/mnm/deaths.py. `count` is absolute -- this stream's total including this
 // death. `died_at` is the Ledger's ISO time; it can't be `at`, which the relay
 // overwrites with its own epoch-ms stamp. `test` marks one fired from /control
 // to preview the effect.
@@ -45,9 +45,9 @@ export interface DeathEvent extends OverlayEvent {
   test?: boolean
 }
 
-// A Monsters & Memories zone-in, from backend/zones.py watching Player.log.
+// A Monsters & Memories zone-in, from backend/games/mnm/zones.py watching Player.log.
 // `zone` is the game's internal name ("nightharbore"); `name` and `lore` come
-// from backend/zones.json, lore empty until you write one.
+// from backend/games/mnm/zones.json, lore empty until you write one.
 export interface ZoneEvent extends OverlayEvent {
   type: 'zone'
   zone: string
@@ -71,6 +71,28 @@ export interface DeathState {
   session_start: string // ISO, when "New stream" was last pressed
   last: DeathInfo | null
   watching: string | null // the M&M settings folder, or null if not found
+}
+
+// Is the backend reading Monsters & Memories? GET /api/mnm returns it, and the
+// backend pushes it as `type: 'mnm'` whenever it changes (a zone-in, new Ledger
+// rows, the game folder found or lost), so nothing has to poll for it.
+export interface MnmZone {
+  zone: string | null
+  name: string | null
+  lore: string
+  watching: string | null // Player.log's path, or null if M&M wasn't found
+}
+export interface MnmLedgerRow {
+  at: string
+  actor: string
+  kind: string
+  item?: string | null
+  mob?: string | null
+}
+export interface MnmState {
+  watching: string | null // the settings folder, or null if M&M wasn't found
+  zone: MnmZone
+  last_ledger: MnmLedgerRow | null
 }
 
 // One song request (Phase 13), mirroring SongRequest in backend/songs.py.
@@ -223,6 +245,7 @@ export const useOverlayStore = defineStore('overlay', () => {
   const recentEvents = ref<LoggedEvent[]>([])
   const config = ref<AppConfig | null>(null)
   const deaths = ref<DeathState | null>(null)
+  const mnm = ref<MnmState | null>(null)
   const songs = ref<SongState | null>(null)
   const spotify = ref<SpotifyState | null>(null)
   const subathon = ref<SubathonState | null>(null)
@@ -269,6 +292,20 @@ export const useOverlayStore = defineStore('overlay', () => {
     try {
       const res = await fetch('/api/deaths')
       if (res.ok) deaths.value = await res.json()
+    } catch {
+      // No backend yet; the reconnect will try again.
+    }
+  }
+
+  // State like deaths: fetched on load and on every reconnect, then kept
+  // current by `mnm` pushes.
+  async function loadMnm() {
+    try {
+      const res = await fetch('/api/mnm')
+      if (res.ok) {
+        const { type: _type, ...state } = await res.json()
+        mnm.value = state
+      }
     } catch {
       // No backend yet; the reconnect will try again.
     }
@@ -345,6 +382,12 @@ export const useOverlayStore = defineStore('overlay', () => {
         deaths.value = state
         return
       }
+      // M&M's watcher status: state, pushed on change, never in the feed.
+      if (message.type === 'mnm') {
+        const { type: _type, ...state } = message
+        mnm.value = state
+        return
+      }
       // The song queue's state pushes: the same treatment, for the same reason.
       // Without this every request and skip would land in the activity feed.
       if (message.type === 'songs') {
@@ -407,12 +450,14 @@ export const useOverlayStore = defineStore('overlay', () => {
     recentEvents,
     config,
     deaths,
+    mnm,
     songs,
     spotify,
     subathon,
     connect,
     loadConfig,
     loadDeaths,
+    loadMnm,
     loadSongs,
     loadSpotify,
     loadSubathon,

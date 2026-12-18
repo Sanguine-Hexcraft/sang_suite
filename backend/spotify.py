@@ -24,12 +24,12 @@ Three ideas shape this module:
 
 import asyncio
 import time
-from typing import Callable
+from typing import Awaitable, Callable
 
 from dbus_fast import Message, MessageType
 from dbus_fast.aio import MessageBus
 
-from mnm import Broadcast
+Broadcast = Callable[[dict], Awaitable[None]]
 
 POLL_SECONDS = 1.0
 

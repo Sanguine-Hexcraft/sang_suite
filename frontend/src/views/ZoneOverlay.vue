@@ -3,8 +3,8 @@ import { ref, onMounted, watch, nextTick } from 'vue'
 import { useOverlayStore, type ZoneEvent } from '@/stores/overlay'
 
 // The zone banner's own browser source: a lower-third that rises out of the
-// dark when a Monsters & Memories zone finishes loading (backend/zones.py),
-// holds, and sinks back. Names and lore lines come from backend/zones.json.
+// dark when a Monsters & Memories zone finishes loading (backend/games/mnm/zones.py),
+// holds, and sinks back. Names and lore lines come from backend/games/mnm/zones.json.
 const store = useOverlayStore()
 
 const name = ref('')

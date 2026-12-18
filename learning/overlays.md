@@ -97,7 +97,7 @@ blackletter count of this stream's deaths, and the zone of the last one. Each de
 ring, flares the plaque, and tolls a bell.
 
 **What fires it** — `act_02` events in the game's Ledger
-(`<settings>/<server>/<Character>/Ledger/*_Character_*.json`), polled every 2 seconds.
+(`<settings>/<server>/<Character>/Ledger/*_Character_*.json`), read the moment the game writes them.
 
 **Controls** — the *Death Counter* card on `/control`:
 
@@ -121,7 +121,7 @@ away. Zoning again mid-banner restarts it with the new name. It makes no sound �
 music has that covered.
 
 **What fires it** — the game's `Player.log`, not the Ledger, because the Ledger only notices a zone once
-something happens in it. The backend (`backend/zones.py`) watches for
+something happens in it. The backend (`backend/games/mnm/zones.py`) watches for
 
 ```
 [Client][ZONE] Start zoning process to nightharbore      <- remembers where you're going
@@ -131,7 +131,7 @@ something happens in it. The backend (`backend/zones.py`) watches for
 and fires on the second line, so the banner appears as the loading screen clears instead of behind it.
 Logging in counts as zoning in, so you get a banner for your starting zone too.
 
-**Names and lore — `backend/zones.json`**
+**Names and lore — `backend/games/mnm/zones.json`**
 
 ```json
 "nightharbore": { "name": "Night Harbor East", "lore": "Where the tide brings in the drowned." }
@@ -155,8 +155,8 @@ and the watcher follows it across.
 
 ## Behind the M&M overlays: the Ledger ingester
 
-`backend/ledger.py` isn't an overlay, but it feeds them. Every 2 seconds it reads all of the game's
-Ledger files — your Character log, the Social log (which also records your party members), and the
+`backend/games/mnm/ledger.py` isn't an overlay, but it feeds them. Whenever the game writes one, it
+reads the game's Ledger files — your Character log, the Social log (which also records your party members), and the
 archives — and keeps every event, decoded, in `backend/ledger.db` (SQLite, gitignored). The history
 survives even if the game later prunes its archives.
 

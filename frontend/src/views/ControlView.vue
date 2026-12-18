@@ -20,7 +20,7 @@ const store = useOverlayStore()
 // Plain state rather than separate routes: the settings tab shares the draft,
 // save logic and store with everything else here. Paired with v-show (not
 // v-if) in the template, so switching tabs mid-edit keeps an unsaved draft.
-type Tab = 'live' | 'songs' | 'subathon' | 'settings'
+type Tab = 'live' | 'mnm' | 'songs' | 'subathon' | 'settings'
 const tab = ref<Tab>('live')
 
 // --- backend health -----------------------------------------------------
@@ -45,12 +45,9 @@ let healthTimer: ReturnType<typeof setInterval> | undefined
 onMounted(async () => {
   store.connect() // open (or reuse) the WebSocket
   checkHealth()
-  void loadMnm()
+  void store.loadMnm()
   void loadMedia()
-  healthTimer = setInterval(() => {
-    checkHealth()
-    void loadMnm()
-  }, 10_000)
+  healthTimer = setInterval(checkHealth, 10_000)
   // Fire and forget: OBS may not be running, and that must not hold up the
   // rest of the dashboard loading.
   void loadScenes()
@@ -68,7 +65,11 @@ onMounted(async () => {
 watch(
   () => store.connected,
   (up) => {
-    if (up) void store.loadSongs()
+    if (!up) return
+    void store.loadSongs()
+    // Pushed only on change, so anything that changed while the socket was
+    // down is fetched instead.
+    void store.loadMnm()
   },
 )
 
@@ -398,35 +399,8 @@ function testDeath() {
 // A Test button only proves an overlay can draw. These answer the other half
 // of "is it working?": is the backend actually reading the game? Zone comes
 // from Player.log, the last Ledger event from SQLite -- if either looks stale
-// while you're playing, the watcher is the problem, not the overlay.
-interface ZoneState {
-  zone: string | null
-  name: string | null
-  lore: string
-  watching: string | null // Player.log's path, or null if M&M wasn't found
-}
-interface LedgerRow {
-  at: string
-  actor: string
-  kind: string
-  item?: string | null
-  mob?: string | null
-}
-const zoneState = ref<ZoneState | null>(null)
-const lastLedger = ref<LedgerRow | null>(null)
-
-async function loadMnm() {
-  try {
-    const [zone, recent] = await Promise.all([
-      fetch('/api/zone'),
-      fetch('/api/ledger/recent?limit=1'),
-    ])
-    if (zone.ok) zoneState.value = await zone.json()
-    if (recent.ok) lastLedger.value = (await recent.json())[0] ?? null
-  } catch {
-    // Backend down: the API pill already says so.
-  }
-}
+// while you're playing, the watcher is the problem, not the overlay. Both
+// arrive as `mnm` state pushes when they change, so nothing here polls.
 
 // The last *real* banner the relay sent. The feed already holds it (restored
 // from activity.json on load), so nothing new needs storing. Test zones are
@@ -435,21 +409,10 @@ const lastBanner = computed(() =>
   store.recentEvents.find((e) => e.type === 'zone' && !('test' in e && e.test)),
 )
 
-// A live zone-in updates the card at once rather than on the next poll.
-watch(
-  () => store.lastEvent,
-  (event) => {
-    if (event?.type !== 'zone' || (event as ZoneEvent).test || !zoneState.value) return
-    const { zone, name, lore } = event as ZoneEvent
-    zoneState.value = { ...zoneState.value, zone, name, lore }
-  },
-)
-
 // The zone banner's preview. Uses where you really are, when the backend
 // knows, so it doubles as a check on that zone's name and lore line.
-async function testZone() {
-  await loadMnm()
-  const here = zoneState.value
+function testZone() {
+  const here = store.mnm?.zone
   const zone = here?.zone
     ? { zone: here.zone, name: here.name ?? here.zone, lore: here.lore }
     : { zone: 'underdark', name: 'The Underdark', lore: 'A test of the zone banner.' }
@@ -692,6 +655,7 @@ function accentFor(kind?: string) {
       <h1>SANG SUITE</h1>
       <nav class="tabs">
         <button :class="{ active: tab === 'live' }" @click="tab = 'live'">Live</button>
+        <button :class="{ active: tab === 'mnm' }" @click="tab = 'mnm'">Monsters &amp; Memories</button>
         <button :class="{ active: tab === 'songs' }" @click="tab = 'songs'">Song Requests</button>
         <button :class="{ active: tab === 'subathon' }" @click="tab = 'subathon'">Subathon</button>
         <button :class="{ active: tab === 'settings' }" @click="tab = 'settings'">Alert Settings</button>
@@ -797,65 +761,6 @@ function accentFor(kind?: string) {
 
       <section class="card">
         <h2>
-          Death Counter
-          <span class="status inline">
-            {{ store.deaths && !store.deaths.watching ? 'M&M not found' : '' }}
-          </span>
-        </h2>
-        <p class="death-count">{{ store.deaths?.count ?? '…' }}</p>
-        <p class="hint">
-          Since {{ sinceTime(store.deaths?.session_start) }}
-          <template v-if="store.deaths?.last">
-            · last: {{ store.deaths.last.character }} in {{ store.deaths.last.zone }}
-            at {{ sinceTime(store.deaths.last.at) }}
-          </template>
-        </p>
-        <div class="row">
-          <button class="primary" @click="newStream">New Stream</button>
-          <!-- For when the Ledger gets it wrong: it can't tell us about deaths
-               it didn't record, and act_02 might cover more than dying. -->
-          <button class="icon" title="One fewer" @click="deathCall('/api/deaths/adjust', { delta: -1 })">−1</button>
-          <button class="icon" title="One more" @click="deathCall('/api/deaths/adjust', { delta: 1 })">+1</button>
-          <button @click="testDeath">Test Death</button>
-        </div>
-        <p class="status">{{ deathStatus || 'OBS source: localhost:8000/overlay/deaths (420 × 180)' }}</p>
-      </section>
-
-      <section class="card">
-        <h2>
-          Monsters &amp; Memories
-          <span class="status inline">{{ zoneState && !zoneState.watching ? 'Player.log not found' : '' }}</span>
-        </h2>
-        <!-- Status first, buttons second: if "In" is right and "Last banner"
-             matches your last zone, the backend fired and any missing banner
-             is OBS's side (source URL, visibility, a stale page). -->
-        <dl class="facts">
-          <dt>In</dt>
-          <dd>{{ zoneState?.name ?? '—' }}</dd>
-          <dt>Last banner</dt>
-          <dd>
-            <template v-if="lastBanner">{{ clockTime(lastBanner.at) }} · {{ lastBanner.text }}</template>
-            <template v-else>none in the feed</template>
-          </dd>
-          <dt>Ledger</dt>
-          <dd>
-            <template v-if="lastLedger">
-              {{ sinceTime(lastLedger.at) }} · {{ lastLedger.actor }}: {{ lastLedger.kind }}
-              {{ lastLedger.item ?? '' }}
-            </template>
-            <template v-else>no events yet</template>
-          </dd>
-        </dl>
-        <div class="row">
-          <button class="primary" @click="testZone">Test Zone</button>
-          <button @click="testLevelUp">Test Level Up</button>
-          <button class="icon" title="Refresh" @click="loadMnm">⟳</button>
-        </div>
-        <p class="status">Zone banner: localhost:8000/overlay/zone (1920 × 300, bottom)</p>
-      </section>
-
-      <section class="card">
-        <h2>
           Test Clips
           <span class="status inline">{{ mediaFiles.length }} file(s)</span>
         </h2>
@@ -894,6 +799,69 @@ function accentFor(kind?: string) {
             <span class="amount">{{ event.amount ?? '' }}</span>
           </li>
         </ul>
+      </section>
+    </div>
+
+    <!-- Monsters & Memories. Everything game-specific lives on its own tab,
+         as it does in backend/games/mnm/. -->
+    <div v-show="tab === 'mnm'" class="grid">
+      <section class="card">
+        <h2>
+          Death Counter
+          <span class="status inline">
+            {{ store.deaths && !store.deaths.watching ? 'M&M not found' : '' }}
+          </span>
+        </h2>
+        <p class="death-count">{{ store.deaths?.count ?? '…' }}</p>
+        <p class="hint">
+          Since {{ sinceTime(store.deaths?.session_start) }}
+          <template v-if="store.deaths?.last">
+            · last: {{ store.deaths.last.character }} in {{ store.deaths.last.zone }}
+            at {{ sinceTime(store.deaths.last.at) }}
+          </template>
+        </p>
+        <div class="row">
+          <button class="primary" @click="newStream">New Stream</button>
+          <!-- For when the Ledger gets it wrong: it can't tell us about deaths
+               it didn't record, and act_02 might cover more than dying. -->
+          <button class="icon" title="One fewer" @click="deathCall('/api/deaths/adjust', { delta: -1 })">−1</button>
+          <button class="icon" title="One more" @click="deathCall('/api/deaths/adjust', { delta: 1 })">+1</button>
+          <button @click="testDeath">Test Death</button>
+        </div>
+        <p class="status">{{ deathStatus || 'OBS source: localhost:8000/overlay/deaths (420 × 180)' }}</p>
+      </section>
+
+      <section class="card">
+        <h2>
+          Monsters &amp; Memories
+          <span class="status inline">{{ store.mnm && !store.mnm.zone.watching ? 'Player.log not found' : '' }}</span>
+        </h2>
+        <!-- Status first, buttons second: if "In" is right and "Last banner"
+             matches your last zone, the backend fired and any missing banner
+             is OBS's side (source URL, visibility, a stale page). -->
+        <dl class="facts">
+          <dt>In</dt>
+          <dd>{{ store.mnm?.zone.name ?? '—' }}</dd>
+          <dt>Last banner</dt>
+          <dd>
+            <template v-if="lastBanner">{{ clockTime(lastBanner.at) }} · {{ lastBanner.text }}</template>
+            <template v-else>none in the feed</template>
+          </dd>
+          <dt>Ledger</dt>
+          <dd>
+            <template v-if="store.mnm?.last_ledger">
+              {{ sinceTime(store.mnm.last_ledger.at) }} · {{ store.mnm.last_ledger.actor }}:
+              {{ store.mnm.last_ledger.kind }} {{ store.mnm.last_ledger.item ?? '' }}
+            </template>
+            <template v-else>no events yet</template>
+          </dd>
+        </dl>
+        <div class="row">
+          <button class="primary" @click="testZone">Test Zone</button>
+          <button @click="testLevelUp">Test Level Up</button>
+          <button class="icon" title="Refresh" @click="store.loadMnm">⟳</button>
+        </div>
+        <p class="status">Zone banner: localhost:8000/overlay/zone (1920 × 300, bottom)</p>
       </section>
     </div>
 
