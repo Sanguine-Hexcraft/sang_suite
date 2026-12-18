@@ -20,7 +20,7 @@ const store = useOverlayStore()
 // Plain state rather than separate routes: the settings tab shares the draft,
 // save logic and store with everything else here. Paired with v-show (not
 // v-if) in the template, so switching tabs mid-edit keeps an unsaved draft.
-type Tab = 'live' | 'mnm' | 'songs' | 'subathon' | 'settings'
+type Tab = 'live' | 'mnm' | 'poe2' | 'songs' | 'subathon' | 'settings'
 const tab = ref<Tab>('live')
 
 // --- backend health -----------------------------------------------------
@@ -46,6 +46,7 @@ onMounted(async () => {
   store.connect() // open (or reuse) the WebSocket
   checkHealth()
   void store.loadMnm()
+  void loadBuilds()
   void loadMedia()
   healthTimer = setInterval(checkHealth, 10_000)
   // Fire and forget: OBS may not be running, and that must not hold up the
@@ -433,6 +434,92 @@ function testLevelUp() {
   })
 }
 
+// --- Path of Exile 2: build links ------------------------------------------
+// The list `!build` answers from. Only this page edits it, so it's fetched
+// once and replaced by each call's reply: nothing pushes or polls.
+interface Build {
+  key: string
+  name: string
+  url: string
+}
+interface BuildState {
+  current: string | null
+  builds: Build[]
+}
+const builds = ref<BuildState | null>(null)
+const buildForm = ref({ key: '', name: '', url: '', makeCurrent: false })
+const buildStatus = ref('')
+
+async function buildCall(path: string, method: string, body?: object) {
+  buildStatus.value = ''
+  try {
+    const res = await fetch(path, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    })
+    if (res.ok) {
+      builds.value = await res.json()
+      return true
+    }
+    // FastAPI puts a refusal's reason in `detail`: a string from our own
+    // checks, a list from Pydantic's.
+    const detail = (await res.json().catch(() => ({}))).detail
+    buildStatus.value = typeof detail === 'string' ? detail : `error: ${res.status}`
+  } catch (e) {
+    buildStatus.value = `network error: ${e}`
+  }
+  return false
+}
+
+const loadBuilds = () => buildCall('/api/poe2/builds', 'GET')
+
+async function saveBuild() {
+  const { key, name, url, makeCurrent } = buildForm.value
+  const k = key.trim().toLowerCase()
+  if (!k) {
+    buildStatus.value = 'needs a key: what chat types after !build'
+    return
+  }
+  const ok = await buildCall(`/api/poe2/builds/${encodeURIComponent(k)}`, 'PUT', {
+    name,
+    url,
+    make_current: makeCurrent,
+  })
+  if (ok) {
+    buildForm.value = { key: '', name: '', url: '', makeCurrent: false }
+    buildStatus.value = `saved: !build ${k}`
+  }
+}
+
+function editBuild(build: Build) {
+  buildForm.value = {
+    ...build,
+    makeCurrent: build.key === builds.value?.current,
+  }
+}
+
+function removeBuild(build: Build) {
+  if (!confirm(`Remove "${build.name}"? !build ${build.key} stops working.`)) return
+  void buildCall(`/api/poe2/builds/${encodeURIComponent(build.key)}`, 'DELETE')
+}
+
+// Runs the real command through /api/chat/test: shows exactly what the bot
+// would say, without posting it.
+async function tryBuildCommand() {
+  try {
+    const res = await fetch('/api/chat/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '!build', user: 'dashboard', badges: [] }),
+    })
+    const { replies } = await res.json()
+    buildStatus.value = `bot would say: ${replies[0] ?? '(nothing)'}`
+  } catch (e) {
+    buildStatus.value = `network error: ${e}`
+  }
+}
+
 // --- clip tester ------------------------------------------------------------
 // Sends exactly what twitch.py sends for a media redeem, minus Twitch. Lists
 // files on disk, not routed rewards, so a clip can be checked in OBS (codec,
@@ -656,6 +743,7 @@ function accentFor(kind?: string) {
       <nav class="tabs">
         <button :class="{ active: tab === 'live' }" @click="tab = 'live'">Live</button>
         <button :class="{ active: tab === 'mnm' }" @click="tab = 'mnm'">Monsters &amp; Memories</button>
+        <button :class="{ active: tab === 'poe2' }" @click="tab = 'poe2'">Path of Exile 2</button>
         <button :class="{ active: tab === 'songs' }" @click="tab = 'songs'">Song Requests</button>
         <button :class="{ active: tab === 'subathon' }" @click="tab = 'subathon'">Subathon</button>
         <button :class="{ active: tab === 'settings' }" @click="tab = 'settings'">Alert Settings</button>
@@ -862,6 +950,59 @@ function accentFor(kind?: string) {
           <button class="icon" title="Refresh" @click="store.loadMnm">⟳</button>
         </div>
         <p class="status">Zone banner: localhost:8000/overlay/zone (1920 × 300, bottom)</p>
+      </section>
+    </div>
+
+    <!-- Path of Exile 2, like backend/games/poe2/. -->
+    <div v-show="tab === 'poe2'" class="grid">
+      <section class="card wide">
+        <h2>
+          Builds
+          <span class="status inline">!build · !build &lt;key&gt; · !builds</span>
+        </h2>
+        <ul v-if="builds?.builds.length" class="build-list">
+          <li v-for="build in builds.builds" :key="build.key">
+            <code>{{ build.key }}</code>
+            <span class="b-name">{{ build.name }}</span>
+            <a :href="build.url" target="_blank" rel="noopener noreferrer" class="b-url">{{ build.url }}</a>
+            <span v-if="build.key === builds.current" class="status open">current</span>
+            <button
+              v-else
+              @click="buildCall('/api/poe2/builds/current', 'POST', { key: build.key })"
+            >
+              Make current
+            </button>
+            <button @click="editBuild(build)">Edit</button>
+            <button class="icon" title="Remove" @click="removeBuild(build)">✕</button>
+          </li>
+        </ul>
+        <p v-else class="hint">No builds yet. Add one below; the first becomes current.</p>
+
+        <!-- Saving an existing key updates that build, so a new link for the
+             same build keeps its !build name. -->
+        <div class="row">
+          <label class="field">
+            <span>Key (chat types !build &lt;key&gt;)</span>
+            <input v-model="buildForm.key" placeholder="monk" maxlength="30" />
+          </label>
+          <label class="field">
+            <span>Name</span>
+            <input v-model="buildForm.name" placeholder="Lightning Monk" maxlength="60" />
+          </label>
+          <label class="field grow">
+            <span>Link</span>
+            <input v-model="buildForm.url" placeholder="https://pobb.in/..." maxlength="300" @keyup.enter="saveBuild" />
+          </label>
+        </div>
+        <label class="check">
+          <input v-model="buildForm.makeCurrent" type="checkbox" />
+          <span>Make this the current build (what plain !build links)</span>
+        </label>
+        <div class="row">
+          <button class="primary" @click="saveBuild">Save build</button>
+          <button @click="tryBuildCommand">Try !build</button>
+        </div>
+        <p class="status">{{ buildStatus || '—' }}</p>
       </section>
     </div>
 
@@ -1407,6 +1548,32 @@ function accentFor(kind?: string) {
 .song-queue .icon {
   float: right;
   padding: 0 6px;
+}
+
+/* PoE2 build list: one row per build, link truncated so a long PoB URL
+   can't push the buttons off the card. */
+.build-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 13px;
+}
+
+.build-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+}
+
+.build-list .b-url {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: inherit;
+  opacity: 0.7;
 }
 
 /* Label/value pairs for the watcher status: a two-column grid keeps the

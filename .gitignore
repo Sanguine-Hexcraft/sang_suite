@@ -83,3 +83,7 @@ backend/songs.json.tmp
 # state, saved so a restart mid-subathon doesn't lose the clock.
 backend/subathon.json
 backend/subathon.json.tmp
+
+# PoE2 build links for !build, edited from the dashboard. Machine-local state.
+backend/poe2.json
+backend/poe2.json.tmp

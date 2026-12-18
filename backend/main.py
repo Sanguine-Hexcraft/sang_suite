@@ -20,7 +20,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from announcer import Announcer
 from chat import ChatBot
 from commands import ChatCommands
-from games import mnm
+from games import mnm, poe2
 from obs_backup import backup as backup_obs_config
 from songs import SongQueue
 from spotify import SpotifyWatcher
@@ -662,6 +662,10 @@ chat_commands = ChatCommands(
     lambda: config,
     lambda: chat_bot.bot_user_id,
 )
+# Path of Exile 2: no watchers, just build links and the chat commands for them.
+poe2_builds = poe2.Builds()
+chat_commands.register(poe2_builds.commands())
+app.include_router(poe2.make_router(poe2_builds))
 
 
 @app.get("/api/health")

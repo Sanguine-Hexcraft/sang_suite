@@ -83,6 +83,14 @@ class ChatCommands:
             "!lurk": self._lurk,
         }
 
+    def register(self, commands: dict[str, Callable[[ChatLine, str, Reply], Awaitable[None]]]) -> None:
+        """Add commands from elsewhere (a game package's, say). Same handler
+        shape as the built-ins: (line, args, reply)."""
+        for name, handler in commands.items():
+            if name in self._commands:
+                raise ValueError(f"chat command {name} is already taken")
+            self._commands[name] = handler
+
     # --- entry points -------------------------------------------------------
     async def handle(self, line: ChatLine, reply: Reply | None = None) -> None:
         """Every chat message comes through here. Most are ignored."""

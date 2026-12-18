@@ -504,6 +504,9 @@ backend/
       ledger.py      # Ledger ingester: every event into SQLite, level-up alerts, stats
       zones.py       # Player.log reader for the zone banner
       zones.json     # zone display names and lore lines -- edit freely, re-read live
+    poe2/
+      builds.py      # build links for !build / !build <key> / !builds, saved to poe2.json
+      routes.py      # /api/poe2/builds
   requirements.txt   # pinned dependencies
   .env.example       # configuration template
   # gitignored, created at runtime:
