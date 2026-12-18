@@ -211,6 +211,11 @@ body {
 }
 
 .clip {
+  /* Files otherwise play at their native pixel size, which ranged from 220px
+     gifs to 1080p clips. A fixed height in vh (the browser source is the
+     whole canvas) evens them out; object-fit keeps the aspect ratio when
+     max-width caps a wide clip, leaving the rest transparent. */
+  height: 50vh;
   max-width: 100vw;
   max-height: 100vh;
   object-fit: contain;
